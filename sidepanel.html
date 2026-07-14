@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>画像内テキスト翻訳</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header>
+    <div class="row">
+      <label>原文
+        <select id="src-lang"></select>
+      </label>
+      <span class="arrow">→</span>
+      <label>訳文
+        <select id="tgt-lang"></select>
+      </label>
+    </div>
+    <div class="row">
+      <label>エンジン
+        <select id="engine">
+          <option value="chrome">Chrome内蔵（無料・ローカル）</option>
+          <option value="deepl">DeepL API（テキスト翻訳）</option>
+          <option value="gemini">Gemini API（画像ごと翻訳・高精度）</option>
+        </select>
+      </label>
+      <span id="deepl-usage" class="usage"></span>
+    </div>
+    <div class="row" id="deepl-row" hidden>
+      <input type="password" id="deepl-key" placeholder="DeepL APIキー（例: xxxx…:fx）">
+      <button id="btn-deepl-test">接続テスト</button>
+    </div>
+    <div class="row" id="gemini-row" hidden>
+      <input type="password" id="gemini-key" placeholder="Gemini APIキー">
+      <input type="text" id="gemini-model" placeholder="モデル" value="gemini-3.1-flash-lite">
+      <button id="btn-gemini-test">接続テスト</button>
+    </div>
+    <div class="row" id="gemini-note" hidden>
+      <span class="usage">Geminiは画像を直接読むためOCR不要（縦書き・手書きも対応）。画像がGoogleに送信されます。</span>
+    </div>
+    <div class="row opts">
+      <label><input type="checkbox" id="opt-vertical"> 縦書き</label>
+      <label><input type="checkbox" id="opt-autodetect" checked> 言語を自動判定</label>
+      <label><input type="checkbox" id="opt-autorun" checked> 読込時に全体OCR</label>
+    </div>
+    <div class="row">
+      <button id="btn-full" class="primary">全体を翻訳</button>
+      <button id="btn-cancel" hidden>中止</button>
+    </div>
+    <div id="status" class="status"></div>
+    <div id="progress" class="progress" hidden><div id="progress-bar"></div></div>
+    <div id="lang-hint" class="lang-hint" hidden></div>
+    <div id="dl-retry" hidden>
+      <button id="btn-dl-retry" class="primary">翻訳を再試行</button>
+    </div>
+  </header>
+
+  <section id="preview-wrap" hidden>
+    <p class="tip">画像上をドラッグすると、その範囲だけOCRできます（吹き出し単位が高精度）</p>
+    <div id="canvas-holder">
+      <div id="canvas-stage">
+        <canvas id="preview-canvas"></canvas>
+        <div id="sel-box" hidden></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="results"></section>
+
+  <section id="manual">
+    <details>
+      <summary>テキストを直接翻訳（キャプション・ツイート・コメント用）</summary>
+      <textarea id="manual-text" rows="3" placeholder="ここに貼り付け"></textarea>
+      <button id="btn-manual">翻訳</button>
+    </details>
+  </section>
+
+  <div id="empty-state">
+    <p>使い方（pixiv / X 対応）：</p>
+    <p>① 画像にマウスを乗せて「🌐 画像内テキストを翻訳」を押す</p>
+    <p>② または画像を右クリック →「この画像内のテキストを翻訳」</p>
+  </div>
+
+  <script src="vendor/tesseract/tesseract.min.js"></script>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

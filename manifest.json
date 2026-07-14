@@ -1,0 +1,67 @@
+{
+  "manifest_version": 3,
+  "name": "Pixiv / X Image Translator",
+  "version": "0.3.0",
+  "description": "pixivやXの画像内テキストを翻訳（日・中(簡/繁)・韓・英）。Chrome内蔵ローカル翻訳・DeepL・Gemini(画像ごと翻訳)に対応。",
+  "minimum_chrome_version": "138",
+  "permissions": [
+    "sidePanel",
+    "contextMenus",
+    "storage",
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "https://i.pximg.net/*",
+    "https://pbs.twimg.com/*",
+    "https://tessdata.projectnaptha.com/*",
+    "https://api-free.deepl.com/*",
+    "https://api.deepl.com/*",
+    "https://generativelanguage.googleapis.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.pixiv.net/*",
+        "https://x.com/*",
+        "https://twitter.com/*"
+      ],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "画像翻訳パネルを開く",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "homepage_url": "https://github.com/<your-username>/pixiv-image-translator",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "pximg_referer",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  }
+}

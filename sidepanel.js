@@ -44,7 +44,7 @@ const els = {
   status: $("#status"), progress: $("#progress"), bar: $("#progress-bar"),
   previewWrap: $("#preview-wrap"), canvas: $("#preview-canvas"),
   stage: $("#canvas-stage"), selBox: $("#sel-box"), overlay: $("#overlay"),
-  btnFull: $("#btn-full"), btnCancel: $("#btn-cancel"),
+  btnFull: $("#btn-full"), btnCancel: $("#btn-cancel"), btnSave: $("#btn-save"),
   results: $("#results"), empty: $("#empty-state"),
   manualText: $("#manual-text"), btnManual: $("#btn-manual"),
   langHint: $("#lang-hint"), dlRetry: $("#dl-retry"), btnDlRetry: $("#btn-dl-retry"),
@@ -160,6 +160,7 @@ async function handleJob(job) {
   hideRetry();
   lastSegments = [];
   clearOverlay();
+  updateSaveButton();
   try {
     setStatus("画像を取得中…");
     const resp = await fetch(job.imageUrl, { credentials: "omit" });
@@ -202,7 +203,7 @@ function prepareCanvases(bmp) {
   const h = Math.round(bmp.height * k);
   els.canvas.width = w;
   els.canvas.height = h;
-  els.canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
+  els.canvas.getContext("2d", { willReadFrequently: true }).drawImage(bmp, 0, 0, w, h);
 
   // 全体OCR用の縮小グレースケールコピー（速度優先。高精度モードは少し大きめに）
   const MAX2 = els.best.checked ? 2400 : 1800;
@@ -429,6 +430,11 @@ function renderOverlay() {
     const span = document.createElement("span");
     span.textContent = s.translation;
     box.appendChild(span);
+    // 吹き出しの背景色をサンプリングして自然に馴染ませる
+    if (s.bg === undefined) s.bg = sampleBoxColor(s.box);
+    const bg = s.bg || { r: 255, g: 255, b: 255 };
+    box.style.background = `rgba(${bg.r}, ${bg.g}, ${bg.b}, 0.95)`;
+    span.style.color = luma(bg) > 140 ? "#111" : "#fff";
     els.overlay.appendChild(box);
   }
   // レイアウト確定後にフォントサイズをボックスに合わせて縮小
@@ -460,6 +466,147 @@ window.addEventListener("resize", () => {
     for (const box of els.overlay.children) fitOverlayText(box);
   }, 150);
 }, { passive: true });
+
+/* ================= 背景色サンプリング / 翻訳画像の書き出し ================= */
+
+function luma(c) {
+  return 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+}
+
+// box領域の最頻色（≒吹き出しの地の色）をサンプリング。textはノイズなので量子化した最頻値を採用。
+function sampleBoxColor(box) {
+  try {
+    const ctx = els.canvas.getContext("2d", { willReadFrequently: true });
+    const x = Math.max(0, Math.floor(Math.min(box.x0, box.x1)));
+    const y = Math.max(0, Math.floor(Math.min(box.y0, box.y1)));
+    const w = Math.min(els.canvas.width - x, Math.ceil(Math.abs(box.x1 - box.x0)));
+    const h = Math.min(els.canvas.height - y, Math.ceil(Math.abs(box.y1 - box.y0)));
+    if (w < 2 || h < 2) return null;
+    const img = ctx.getImageData(x, y, w, h).data;
+    const total = w * h;
+    const stride = Math.max(1, Math.floor(total / 1500));
+    const counts = new Map();
+    const sums = new Map();
+    for (let i = 0; i < total; i += stride) {
+      const o = i * 4;
+      if (img[o + 3] < 128) continue; // 透明はスキップ
+      const r = img[o], g = img[o + 1], b = img[o + 2];
+      const key = ((r & 0xE0) << 16) | ((g & 0xE0) << 8) | (b & 0xE0);
+      counts.set(key, (counts.get(key) || 0) + 1);
+      const s = sums.get(key) || [0, 0, 0];
+      s[0] += r; s[1] += g; s[2] += b;
+      sums.set(key, s);
+    }
+    let best = -1, bk = -1;
+    for (const [k, c] of counts) { if (c > best) { best = c; bk = k; } }
+    if (bk < 0) return null;
+    const s = sums.get(bk), n = counts.get(bk);
+    return { r: Math.round(s[0] / n), g: Math.round(s[1] / n), b: Math.round(s[2] / n) };
+  } catch {
+    return null; // canvasがtaintされている等
+  }
+}
+
+function roundRectPath(ctx, x, y, w, h, r) {
+  if (ctx.roundRect) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); return; }
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// 幅maxWに収まるよう改行（空白ありは単語単位、CJKは文字単位）。改行文字も尊重。
+function wrapText(ctx, text, maxW) {
+  const lines = [];
+  for (const para of String(text).split("\n")) {
+    const hasSpace = /\s/.test(para);
+    const units = hasSpace ? para.split(/\s+/).filter(Boolean) : Array.from(para);
+    let cur = "";
+    for (const u of units) {
+      const test = hasSpace ? (cur ? cur + " " + u : u) : cur + u;
+      if (cur && ctx.measureText(test).width > maxW) {
+        lines.push(cur);
+        cur = u;
+      } else {
+        cur = test;
+      }
+    }
+    if (cur) lines.push(cur);
+  }
+  return lines.length ? lines : [String(text)];
+}
+
+// box内に収まる最大フォントで中央揃え描画
+function fitAndDrawText(ctx, text, cx, cy, maxW, maxH) {
+  const family = '"Hiragino Sans", "Yu Gothic UI", Meiryo, sans-serif';
+  let fs = Math.max(8, Math.min(48, Math.floor(maxH * 0.6)));
+  let lines = [];
+  for (; fs >= 8; fs--) {
+    ctx.font = `700 ${fs}px ${family}`;
+    lines = wrapText(ctx, text, maxW);
+    const lh = fs * 1.15;
+    const fits = lines.length * lh <= maxH && lines.every((l) => ctx.measureText(l).width <= maxW);
+    if (fits) break;
+  }
+  ctx.font = `700 ${fs}px ${family}`;
+  const lh = fs * 1.15;
+  const startY = cy - (lines.length - 1) * lh / 2;
+  lines.forEach((l, i) => ctx.fillText(l, cx, startY + i * lh));
+}
+
+function drawOverlayBox(ctx, seg) {
+  const b = seg.box;
+  const x = Math.min(b.x0, b.x1), y = Math.min(b.y0, b.y1);
+  const w = Math.abs(b.x1 - b.x0), h = Math.abs(b.y1 - b.y0);
+  if (w < 4 || h < 4) return;
+  const bg = seg.bg || sampleBoxColor(seg.box) || { r: 255, g: 255, b: 255 };
+  ctx.save();
+  ctx.fillStyle = `rgba(${bg.r}, ${bg.g}, ${bg.b}, 0.95)`;
+  roundRectPath(ctx, x, y, w, h, Math.min(6, h * 0.15));
+  ctx.fill();
+  ctx.fillStyle = luma(bg) > 140 ? "#111" : "#fff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const pad = Math.max(2, w * 0.05);
+  fitAndDrawText(ctx, seg.translation, x + w / 2, y + h / 2, w - pad * 2, h - pad * 2);
+  ctx.restore();
+}
+
+function exportTranslatedImage() {
+  if (!imageLoaded) { setError("画像がありません"); return; }
+  const withBoxes = lastSegments.filter((s) => s.box && s.translation);
+  if (!withBoxes.length) {
+    setError("重ねられる訳文がありません（位置情報付きの翻訳が必要です。Geminiが最も正確）");
+    return;
+  }
+  const out = document.createElement("canvas");
+  out.width = els.canvas.width;
+  out.height = els.canvas.height;
+  const octx = out.getContext("2d");
+  octx.drawImage(els.canvas, 0, 0);
+  for (const s of withBoxes) drawOverlayBox(octx, s);
+  out.toBlob((blob) => {
+    if (!blob) { setError("画像の書き出しに失敗しました"); return; }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    a.href = url;
+    a.download = `translated-${ts}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatus(`翻訳画像を保存しました（${withBoxes.length}件を合成）`, "ok");
+  }, "image/png");
+}
+
+function updateSaveButton() {
+  if (!els.btnSave) return;
+  els.btnSave.hidden = !lastSegments.some((s) => s.box && s.translation);
+}
 
 /* ================= 翻訳: DeepL API ================= */
 
@@ -976,6 +1123,7 @@ function showRun(segs, srcKey, tgtKey, region) {
   if (region) lastSegments = lastSegments.concat(segs);
   else lastSegments = segs.slice();
   renderOverlay();
+  updateSaveButton();
 }
 
 function startRunBlock(srcKey, tgtKey, region) {
@@ -1016,6 +1164,8 @@ function appendPair(run, orig, trans) {
 /* ================= ボタン類 ================= */
 
 els.btnFull.addEventListener("click", () => runPipeline(null));
+
+els.btnSave.addEventListener("click", exportTranslatedImage);
 
 els.btnCancel.addEventListener("click", async () => {
   cancelRequested = true;

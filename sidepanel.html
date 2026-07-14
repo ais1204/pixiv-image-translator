@@ -58,7 +58,10 @@
   </header>
 
   <section id="preview-wrap" hidden>
-    <p class="tip">画像上をドラッグすると、その範囲だけOCRできます（吹き出し単位が高精度）</p>
+    <div class="preview-toolbar">
+      <p class="tip">画像上をドラッグすると、その範囲だけOCRできます（吹き出し単位が高精度）</p>
+      <button id="btn-save" hidden>🖼 翻訳画像を保存</button>
+    </div>
     <div id="canvas-holder">
       <div id="canvas-stage">
         <canvas id="preview-canvas"></canvas>

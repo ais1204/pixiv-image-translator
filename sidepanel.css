@@ -127,6 +127,15 @@ button.primary {
 
 .tip { font-size: 11px; color: var(--muted); margin: 6px 0 4px; }
 
+.preview-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#btn-save { white-space: nowrap; flex-shrink: 0; }
+
 #canvas-holder {
   max-height: 60vh;
   overflow: auto;

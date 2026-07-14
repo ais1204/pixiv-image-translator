@@ -151,6 +151,38 @@ button.primary {
   pointer-events: none;
 }
 
+/* 訳文を画像に重ねるオーバーレイ層（表示専用・ポインタは透過して範囲選択を妨げない） */
+#overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.ov-box {
+  position: absolute;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  box-sizing: border-box;
+  padding: 1px 2px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18);
+}
+
+.ov-box span {
+  display: block;
+  width: 100%;
+  text-align: center;
+  line-height: 1.12;
+  font-weight: 700;
+  color: #111;
+  word-break: break-word;
+  font-family: "Hiragino Sans", "Yu Gothic UI", Meiryo, sans-serif;
+}
+
 .run {
   border: 1px solid var(--line);
   border-radius: 8px;

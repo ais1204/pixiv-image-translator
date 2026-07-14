@@ -22,8 +22,9 @@ const DEEPL_LANG = {
   "en":      { src: "EN", tgt: "EN-US" },
 };
 
-// OCRの言語データ（初回のみDL、以後はIndexedDBにキャッシュされる）
-const LANG_PATH = "https://tessdata.projectnaptha.com/4.0.0_fast";
+// OCRの言語データCDN（初回のみDL、以後はIndexedDBにキャッシュされる）
+// _fast=軽量・高速 / _best=高精度・大きめで低速
+const TESS_BASE = "https://tessdata.projectnaptha.com/";
 
 // Gemini
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
@@ -39,9 +40,10 @@ const els = {
   geminiKey: $("#gemini-key"), geminiModel: $("#gemini-model"),
   btnGeminiTest: $("#btn-gemini-test"),
   vertical: $("#opt-vertical"), autoDetect: $("#opt-autodetect"), autoRun: $("#opt-autorun"),
+  best: $("#opt-best"), overlayOpt: $("#opt-overlay"),
   status: $("#status"), progress: $("#progress"), bar: $("#progress-bar"),
   previewWrap: $("#preview-wrap"), canvas: $("#preview-canvas"),
-  stage: $("#canvas-stage"), selBox: $("#sel-box"),
+  stage: $("#canvas-stage"), selBox: $("#sel-box"), overlay: $("#overlay"),
   btnFull: $("#btn-full"), btnCancel: $("#btn-cancel"),
   results: $("#results"), empty: $("#empty-state"),
   manualText: $("#manual-text"), btnManual: $("#btn-manual"),
@@ -55,11 +57,12 @@ let wholeOcrCanvas = null;   // 全体OCR用の縮小コピー（速度対策）
 let busy = false;
 let cancelRequested = false;
 let lastJobTs = 0;
-let lastRegion = null;       // 直前のOCR範囲（やり直しに使う）
-let pendingTranslation = null; // OCR済みだが翻訳が未完了のときの退避 { segments, srcKey, tgtKey, conf }
+let lastRegion = null;       // 直前の処理範囲（やり直しに使う）
+let pendingTranslation = null; // OCR済みだが翻訳が未完了のときの退避 { segs, srcKey, tgtKey, region, conf }
+let lastSegments = [];       // オーバーレイ用：現在表示中のセグメント（{text, translation, box}）
 
 let worker = null;
-let workerLangs = "";
+let workerKey = "";          // langs + langPath の組み合わせで再生成を判定
 let visionAbort = null;      // Geminiリクエストの中止用
 const translators = new Map(); // "src>tgt" -> Translator | null(利用不可)
 let detector = null;
@@ -112,6 +115,8 @@ async function loadSettings() {
   els.vertical.checked = !!settings.vertical;
   els.autoDetect.checked = settings.autoDetect !== false;
   els.autoRun.checked = settings.autoRun !== false;
+  els.best.checked = !!settings.best;
+  els.overlayOpt.checked = !!settings.overlay;
   applyEngineVisibility();
 }
 
@@ -127,6 +132,8 @@ function saveSettings() {
       vertical: els.vertical.checked,
       autoDetect: els.autoDetect.checked,
       autoRun: els.autoRun.checked,
+      best: els.best.checked,
+      overlay: els.overlayOpt.checked,
     },
   });
 }
@@ -151,6 +158,8 @@ async function handleJob(job) {
   els.empty.hidden = true;
   hideLangHint();
   hideRetry();
+  lastSegments = [];
+  clearOverlay();
   try {
     setStatus("画像を取得中…");
     const resp = await fetch(job.imageUrl, { credentials: "omit" });
@@ -195,8 +204,8 @@ function prepareCanvases(bmp) {
   els.canvas.height = h;
   els.canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
 
-  // 全体OCR用の縮小グレースケールコピー（速度優先）
-  const MAX2 = 1800;
+  // 全体OCR用の縮小グレースケールコピー（速度優先。高精度モードは少し大きめに）
+  const MAX2 = els.best.checked ? 2400 : 1800;
   const k2 = Math.min(1, MAX2 / Math.max(w, h));
   wholeOcrCanvas = document.createElement("canvas");
   wholeOcrCanvas.width = Math.max(1, Math.round(w * k2));
@@ -270,18 +279,24 @@ function updateSelBox(x, y, w, h) {
 
 /* ================= OCR ================= */
 
+function langPath() {
+  return TESS_BASE + (els.best.checked ? "4.0.0_best" : "4.0.0_fast");
+}
+
 async function getWorker(langs) {
-  if (worker && workerLangs === langs) return worker;
+  const path = langPath();
+  const key = langs + "|" + path;
+  if (worker && workerKey === key) return worker;
   if (worker) {
     try { await worker.terminate(); } catch {}
     worker = null;
-    workerLangs = "";
+    workerKey = "";
   }
-  setStatus(`OCRモデルを準備中 (${langs})… 初回は数MBダウンロードします`);
+  setStatus(`OCRモデルを準備中 (${langs}${els.best.checked ? " / 高精度" : ""})… 初回は数MBダウンロードします`);
   const w = await Tesseract.createWorker(langs, 1, {
     workerPath: chrome.runtime.getURL("vendor/tesseract/worker.min.js"),
     corePath: chrome.runtime.getURL("vendor/tesseract/core"),
-    langPath: LANG_PATH,
+    langPath: path,
     workerBlobURL: false, // 拡張機能のCSPでは blob: worker が使えないため必須
     logger: (m) => {
       if (m.status === "recognizing text") {
@@ -291,12 +306,19 @@ async function getWorker(langs) {
     },
   });
   worker = w;
-  workerLangs = langs;
+  workerKey = key;
   return w;
 }
 
+// OCR入力canvasと、そのbbox→プレビューcanvas座標への変換関数を返す
 function makeOcrInput(region) {
-  if (!region) return wholeOcrCanvas;
+  if (!region) {
+    const f = els.canvas.width / wholeOcrCanvas.width; // 縦横同一比率
+    return {
+      canvas: wholeOcrCanvas,
+      toCanvas: (b) => ({ x0: b.x0 * f, y0: b.y0 * f, x1: b.x1 * f, y1: b.y1 * f }),
+    };
+  }
   // 選択範囲は等倍で切り出し、小さければ2倍に拡大（小さい文字対策）
   const up = Math.max(region.width, region.height) < 700 ? 2 : 1;
   const c = document.createElement("canvas");
@@ -311,27 +333,133 @@ function makeOcrInput(region) {
     region.left, region.top, region.width, region.height,
     0, 0, c.width, c.height
   );
-  return c;
+  return {
+    canvas: c,
+    toCanvas: (b) => ({
+      x0: region.left + b.x0 / up,
+      y0: region.top + b.y0 / up,
+      x1: region.left + b.x1 / up,
+      y1: region.top + b.y1 / up,
+    }),
+  };
 }
 
+// 1段落を1行にまとめる（CJKは行間の余計な空白を除去）
+function normalizeSeg(raw, cjk) {
+  const lines = String(raw)
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => (cjk ? s.replace(/(?<=[^\x00-\x7F])[ \t]+(?=[^\x00-\x7F])/g, "") : s));
+  if (!lines.length) return "";
+  return lines.join(cjk ? "" : " ").replace(/\s{2,}/g, " ").trim();
+}
+
+function isMeaningful(s) {
+  return s.replace(/[\s\p{P}\p{S}]/gu, "").length >= 2;
+}
+
+// Tesseract結果から段落（テキスト＋bbox）を集める。v5/v6のblocks構造とv4のflat構造の両対応。
+function collectParagraphs(data) {
+  const res = [];
+  if (data && Array.isArray(data.blocks) && data.blocks.length) {
+    for (const b of data.blocks) {
+      const ps = Array.isArray(b.paragraphs) && b.paragraphs.length ? b.paragraphs : [b];
+      for (const p of ps) res.push({ text: p.text || "", bbox: p.bbox || b.bbox });
+    }
+  } else if (data && Array.isArray(data.paragraphs) && data.paragraphs.length) {
+    for (const p of data.paragraphs) res.push({ text: p.text || "", bbox: p.bbox });
+  }
+  return res;
+}
+
+// bbox付きセグメント配列を構築。段落が取れなければテキストのみにフォールバック。
+function buildOcrSegments(data, srcKey, toCanvas) {
+  const cjk = srcKey !== "en";
+  const out = [];
+  for (const p of collectParagraphs(data)) {
+    const t = normalizeSeg(p.text, cjk);
+    if (!isMeaningful(t)) continue;
+    out.push({ text: t, translation: null, box: p.bbox ? toCanvas(p.bbox) : null });
+  }
+  if (!out.length) {
+    for (const t of cleanSegments(data.text || "", srcKey)) {
+      out.push({ text: t, translation: null, box: null });
+    }
+  }
+  return out;
+}
+
+// テキストのみのフォールバック用
 function cleanSegments(raw, srcKey) {
   const cjk = srcKey !== "en";
   const segs = [];
   for (const para of String(raw).split(/\n{2,}/)) {
-    const lines = para
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean)
-      // OCRがCJK文字間に入れてしまう余計な空白を除去
-      .map((s) => (cjk ? s.replace(/(?<=[^\x00-\x7F])[ \t]+(?=[^\x00-\x7F])/g, "") : s));
-    if (!lines.length) continue;
-    let joined = lines.join(cjk ? "" : " ").replace(/\s{2,}/g, " ").trim();
-    // 記号だけのゴミ行を捨てる
-    const letters = joined.replace(/[\s\p{P}\p{S}]/gu, "");
-    if (letters.length >= 2) segs.push(joined);
+    const joined = normalizeSeg(para, cjk);
+    if (isMeaningful(joined)) segs.push(joined);
   }
   return segs;
 }
+
+/* ================= オーバーレイ ================= */
+
+function clearOverlay() {
+  if (els.overlay) els.overlay.innerHTML = "";
+}
+
+function renderOverlay() {
+  clearOverlay();
+  if (!els.overlayOpt.checked) return;
+  const cw = els.canvas.width, ch = els.canvas.height;
+  if (!cw || !ch) return;
+  for (const s of lastSegments) {
+    if (!s.box || !s.translation) continue;
+    const b = s.box;
+    const x0 = Math.max(0, Math.min(b.x0, b.x1));
+    const y0 = Math.max(0, Math.min(b.y0, b.y1));
+    const x1 = Math.min(cw, Math.max(b.x0, b.x1));
+    const y1 = Math.min(ch, Math.max(b.y0, b.y1));
+    if (x1 - x0 < 4 || y1 - y0 < 4) continue;
+    const box = document.createElement("div");
+    box.className = "ov-box";
+    box.style.left = (x0 / cw * 100) + "%";
+    box.style.top = (y0 / ch * 100) + "%";
+    box.style.width = ((x1 - x0) / cw * 100) + "%";
+    box.style.height = ((y1 - y0) / ch * 100) + "%";
+    const span = document.createElement("span");
+    span.textContent = s.translation;
+    box.appendChild(span);
+    els.overlay.appendChild(box);
+  }
+  // レイアウト確定後にフォントサイズをボックスに合わせて縮小
+  requestAnimationFrame(() => {
+    for (const box of els.overlay.children) fitOverlayText(box);
+  });
+}
+
+function fitOverlayText(box) {
+  const span = box.firstElementChild;
+  if (!span) return;
+  const maxH = box.clientHeight, maxW = box.clientWidth;
+  if (maxH <= 0 || maxW <= 0) return;
+  let fs = Math.max(8, Math.min(22, Math.floor(maxH * 0.6)));
+  span.style.fontSize = fs + "px";
+  let guard = 0;
+  while (fs > 7 && (span.offsetHeight > maxH || span.scrollWidth > maxW) && guard < 40) {
+    fs -= 1;
+    span.style.fontSize = fs + "px";
+    guard += 1;
+  }
+}
+
+// 表示サイズ変化時にオーバーレイのフォントを再フィット
+let fitTimer = 0;
+window.addEventListener("resize", () => {
+  clearTimeout(fitTimer);
+  fitTimer = setTimeout(() => {
+    for (const box of els.overlay.children) fitOverlayText(box);
+  }, 150);
+}, { passive: true });
 
 /* ================= 翻訳: DeepL API ================= */
 
@@ -340,7 +468,6 @@ function deeplKeyValue() {
 }
 
 function deeplBase(key) {
-  // Freeプランのキーは ":fx" で終わる
   return key.endsWith(":fx") ? "https://api-free.deepl.com" : "https://api.deepl.com";
 }
 
@@ -469,7 +596,24 @@ function geminiExtractText(data) {
   return parts.map((p) => p.text || "").join("");
 }
 
-// 画像 → [{original, translation}]
+// Geminiの box_2d ([ymin,xmin,ymax,xmax] 0-1000) → 0..1 の割合 boxへ
+function parseBox2d(b) {
+  if (!Array.isArray(b) || b.length !== 4) return null;
+  const n = b.map(Number);
+  if (n.some((v) => !isFinite(v))) return null;
+  const [ymin, xmin, ymax, xmax] = n;
+  const box = {
+    x0: Math.min(xmin, xmax) / 1000,
+    y0: Math.min(ymin, ymax) / 1000,
+    x1: Math.max(xmin, xmax) / 1000,
+    y1: Math.max(ymin, ymax) / 1000,
+  };
+  // 明らかに範囲外なら無効扱い
+  if (box.x1 <= box.x0 || box.y1 <= box.y0 || box.x1 > 1.5 || box.y1 > 1.5) return null;
+  return box;
+}
+
+// 画像 → [{text, translation, box01}]
 async function geminiVision(region, srcKey, tgtKey) {
   const tgtLabel = LANGS[tgtKey].label;
   const srcLabel = LANGS[srcKey] ? LANGS[srcKey].label : "自動判定";
@@ -479,6 +623,7 @@ async function geminiVision(region, srcKey, tgtKey) {
 - 吹き出しやテキストブロックごとに1セグメントに分割し、自然な読み順（右上→左下など）で並べる。
 - 話者の口調・ニュアンス・感情を反映した自然な${tgtLabel}にする。
 - original には読み取った原文、translation には${tgtLabel}訳を入れる。
+- box_2d には、そのテキストが画像内で占める矩形を [ymin, xmin, ymax, xmax] の形式で、画像全体を0〜1000に正規化した整数で入れる。
 - 画像内に文字が無ければ空配列を返す。
 - 原文の言語ヒント: ${srcLabel}`;
 
@@ -499,6 +644,7 @@ async function geminiVision(region, srcKey, tgtKey) {
           properties: {
             original: { type: "STRING" },
             translation: { type: "STRING" },
+            box_2d: { type: "ARRAY", items: { type: "INTEGER" } },
           },
           required: ["original", "translation"],
         },
@@ -518,7 +664,11 @@ async function geminiVision(region, srcKey, tgtKey) {
   if (!Array.isArray(arr)) return [];
   return arr
     .filter((s) => s && (s.original || s.translation))
-    .map((s) => ({ original: String(s.original || ""), translation: String(s.translation || "") }));
+    .map((s) => ({
+      text: String(s.original || ""),
+      translation: String(s.translation || ""),
+      box01: parseBox2d(s.box_2d),
+    }));
 }
 
 // テキスト → 訳文（手入力欄用）
@@ -679,7 +829,7 @@ async function runPipeline(region) {
   }
 }
 
-// Gemini: 画像を直接投げてOCR+翻訳を一括で行う（Tesseract不要）
+// Gemini: 画像を直接投げてOCR+翻訳+位置(bbox)を一括取得（Tesseract不要）
 async function runVisionPipeline(region) {
   const srcKey = els.src.value;
   const tgtKey = els.tgt.value;
@@ -687,16 +837,30 @@ async function runVisionPipeline(region) {
     setStatus("Geminiで画像を解析・翻訳中…");
     showBar(true);
     setBar(0.3);
-    const segments = await geminiVision(region, srcKey, tgtKey);
+    const raw = await geminiVision(region, srcKey, tgtKey);
     showBar(false);
     if (cancelRequested) { setStatus("中止しました"); return; }
-    if (!segments.length) {
+    if (!raw.length) {
       setError("テキストを検出できませんでした。範囲を選択して再試行するか、別の画像でお試しください");
       return;
     }
-    const run = startRunBlock(srcKey, tgtKey, region);
-    for (const s of segments) appendPair(run, s.original, s.translation);
-    setStatus(`完了 — Geminiが ${segments.length} 件を翻訳`, "ok");
+    // Geminiの0..1割合bboxを、送った領域に合わせてプレビューcanvas座標へ
+    const map = region
+      ? (b) => ({
+          x0: region.left + b.x0 * region.width, y0: region.top + b.y0 * region.height,
+          x1: region.left + b.x1 * region.width, y1: region.top + b.y1 * region.height,
+        })
+      : (b) => ({
+          x0: b.x0 * els.canvas.width, y0: b.y0 * els.canvas.height,
+          x1: b.x1 * els.canvas.width, y1: b.y1 * els.canvas.height,
+        });
+    const segs = raw.map((s) => ({
+      text: s.text,
+      translation: s.translation,
+      box: s.box01 ? map(s.box01) : null,
+    }));
+    showRun(segs, srcKey, tgtKey, region);
+    setStatus(`完了 — Geminiが ${segs.length} 件を翻訳`, "ok");
     pendingTranslation = null;
   } catch (e) {
     showBar(false);
@@ -718,7 +882,6 @@ async function runOcrPipeline(region) {
   const ocrLang = vertical ? L.ocrVert : L.ocr;
 
   // Chrome内蔵の場合、翻訳モデルの準備はOCRと並行して開始
-  // （ユーザー操作の直後なのでDL許可が通りやすい）
   const prepPromise = engine === "chrome"
     ? prepareTranslation(L.web, LANGS[tgtKey].web).then(() => null, (e) => e)
     : null;
@@ -730,21 +893,21 @@ async function runOcrPipeline(region) {
       tessedit_pageseg_mode: vertical ? (region ? "5" : "3") : (region ? "6" : "3"),
       preserve_interword_spaces: "1",
     });
-    setStatus("文字を認識中…");
+    setStatus(els.best.checked ? "文字を認識中…（高精度モードは時間がかかります）" : "文字を認識中…");
     showBar(true);
-    const { data } = await w.recognize(input);
+    const { data } = await w.recognize(input.canvas, {}, { text: true, blocks: true });
     showBar(false);
 
-    const segments = cleanSegments(data.text || "", srcKey);
-    if (!segments.length) {
+    const segs = buildOcrSegments(data, srcKey, input.toCanvas);
+    if (!segs.length) {
       setError("テキストを検出できませんでした。吹き出し部分だけをドラッグ選択すると精度が上がります");
       return;
     }
 
-    maybeSuggestLanguage(segments.join("\n"), srcKey);
+    maybeSuggestLanguage(segs.map((s) => s.text).join("\n"), srcKey);
 
-    // 翻訳フェーズに入る前に退避しておく（失敗しても再試行できる）
-    pendingTranslation = { segments, srcKey, tgtKey, conf: data.confidence };
+    // 翻訳フェーズに入る前に退避（失敗しても再試行できる）
+    pendingTranslation = { segs, srcKey, tgtKey, region, conf: data.confidence };
 
     if (engine === "chrome") {
       const prepErr = await prepPromise;
@@ -760,7 +923,7 @@ async function runOcrPipeline(region) {
       }
     }
 
-    await renderTranslation(segments, srcKey, tgtKey, data.confidence, region);
+    await finishOcrTranslate(segs, srcKey, tgtKey, region, data.confidence);
   } catch (e) {
     if (cancelRequested) {
       setStatus("中止しました");
@@ -774,40 +937,46 @@ async function runOcrPipeline(region) {
   }
 }
 
-async function renderTranslation(segments, srcKey, tgtKey, conf, region) {
+// OCR済みセグメントを翻訳して表示（エンジンはChrome/DeepL）
+async function finishOcrTranslate(segs, srcKey, tgtKey, region, conf) {
   const engine = els.engine.value;
   setStatus(engine === "deepl" ? "DeepLで翻訳中…" : "翻訳中…");
-
-  if (engine === "deepl") {
-    // 全セグメントを1リクエストにまとめる（無料枠・レイテンシ節約）
-    const outs = await deeplTranslate(segments, srcKey, tgtKey);
-    const run = startRunBlock(srcKey, tgtKey, region);
-    segments.forEach((seg, i) => {
-      appendPair(run, seg, outs[i] != null ? outs[i] : "(訳が返りませんでした)");
-    });
-  } else {
-    const run = startRunBlock(srcKey, tgtKey, region);
-    for (const seg of segments) {
-      let out;
-      try {
-        out = await translateText(seg, LANGS[srcKey].web, LANGS[tgtKey].web);
-      } catch (e) {
-        out = "(翻訳失敗: " + ((e && e.message) || e) + ")";
-      }
-      appendPair(run, seg, out);
-    }
-  }
-
+  await translateSegments(segs, srcKey, tgtKey, engine);
+  showRun(segs, srcKey, tgtKey, region);
   const c = Math.round(conf || 0);
   setStatus(
     `完了 — OCR信頼度 ${c}%` +
-      (c < 55 ? "（低め：範囲選択や「縦書き」切替を試してみてください）" : ""),
+      (c < 55 ? "（低め：範囲選択・「縦書き」・「高精度OCR」を試してみてください）" : ""),
     "ok"
   );
   pendingTranslation = null;
 }
 
+async function translateSegments(segs, srcKey, tgtKey, engine) {
+  if (engine === "deepl") {
+    const outs = await deeplTranslate(segs.map((s) => s.text), srcKey, tgtKey);
+    segs.forEach((s, i) => { s.translation = outs[i] != null ? outs[i] : "(訳が返りませんでした)"; });
+  } else {
+    for (const s of segs) {
+      try {
+        s.translation = await translateText(s.text, LANGS[srcKey].web, LANGS[tgtKey].web);
+      } catch (e) {
+        s.translation = "(翻訳失敗: " + ((e && e.message) || e) + ")";
+      }
+    }
+  }
+}
+
 /* ================= 結果表示 ================= */
+
+// 結果リストへ追記し、オーバーレイを更新（範囲翻訳は積み上げ、全体翻訳は置き換え）
+function showRun(segs, srcKey, tgtKey, region) {
+  const run = startRunBlock(srcKey, tgtKey, region);
+  for (const s of segs) appendPair(run, s.text, s.translation);
+  if (region) lastSegments = lastSegments.concat(segs);
+  else lastSegments = segs.slice();
+  renderOverlay();
+}
 
 function startRunBlock(srcKey, tgtKey, region) {
   const div = document.createElement("div");
@@ -854,7 +1023,7 @@ els.btnCancel.addEventListener("click", async () => {
   if (worker) {
     try { await worker.terminate(); } catch {}
     worker = null;
-    workerLangs = "";
+    workerKey = "";
   }
 });
 
@@ -864,12 +1033,12 @@ els.btnDlRetry.addEventListener("click", async () => {
     return;
   }
   hideRetry();
-  const { segments, srcKey, tgtKey, conf } = pendingTranslation;
+  const { segs, srcKey, tgtKey, region, conf } = pendingTranslation;
   try {
     if (els.engine.value === "chrome") {
       await prepareTranslation(LANGS[srcKey].web, LANGS[tgtKey].web);
     }
-    await renderTranslation(segments, srcKey, tgtKey, conf, lastRegion);
+    await finishOcrTranslate(segs, srcKey, tgtKey, region, conf);
   } catch (e) {
     setError("翻訳に失敗: " + ((e && e.message) || e));
     showRetry("翻訳を再試行");
@@ -901,7 +1070,6 @@ els.btnManual.addEventListener("click", async () => {
       appendPair(run, text, out);
     } else if (engine === "deepl") {
       setStatus("DeepLで翻訳中…");
-      // 自動判定ONならsource省略でDeepLの言語検出に任せる
       const omitSource = els.autoDetect.checked;
       const [out] = await deeplTranslate([text], els.src.value, tgtKey, { omitSource });
       const run = startRunBlock(els.src.value, tgtKey, null);
@@ -921,7 +1089,10 @@ els.btnManual.addEventListener("click", async () => {
     setStatus("完了", "ok");
   } catch (e) {
     if (e && e.name === "NotAllowedError") {
-      pendingTranslation = { segments: [text], srcKey: els.src.value, tgtKey, conf: 0 };
+      pendingTranslation = {
+        segs: [{ text, translation: null, box: null }],
+        srcKey: els.src.value, tgtKey, region: null, conf: 0,
+      };
       showRetry("翻訳モデルをダウンロードして続行");
       setError("翻訳モデルのダウンロードには操作が必要です。下のボタンを押してください");
     } else {
@@ -938,11 +1109,12 @@ els.btnManual.addEventListener("click", async () => {
   for (const el of [
     els.src, els.tgt, els.engine, els.deeplKey,
     els.geminiKey, els.geminiModel,
-    els.vertical, els.autoDetect, els.autoRun,
+    els.vertical, els.autoDetect, els.autoRun, els.best, els.overlayOpt,
   ]) {
     el.addEventListener("change", saveSettings);
   }
   els.engine.addEventListener("change", applyEngineVisibility);
+  els.overlayOpt.addEventListener("change", renderOverlay);
   await checkPendingJob();
   if (els.engine.value === "deepl" && deeplKeyValue()) {
     refreshDeeplUsage(true).catch(() => {});

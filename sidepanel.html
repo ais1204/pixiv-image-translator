@@ -41,7 +41,9 @@
     <div class="row opts">
       <label><input type="checkbox" id="opt-vertical"> 縦書き</label>
       <label><input type="checkbox" id="opt-autodetect" checked> 言語を自動判定</label>
-      <label><input type="checkbox" id="opt-autorun" checked> 読込時に全体OCR</label>
+      <label><input type="checkbox" id="opt-autorun" checked> 読込時に全体翻訳</label>
+      <label><input type="checkbox" id="opt-best"> 高精度OCR</label>
+      <label><input type="checkbox" id="opt-overlay"> 画像に訳を重ねる</label>
     </div>
     <div class="row">
       <button id="btn-full" class="primary">全体を翻訳</button>
@@ -60,6 +62,7 @@
     <div id="canvas-holder">
       <div id="canvas-stage">
         <canvas id="preview-canvas"></canvas>
+        <div id="overlay"></div>
         <div id="sel-box" hidden></div>
       </div>
     </div>

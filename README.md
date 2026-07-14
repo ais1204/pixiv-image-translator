@@ -109,6 +109,10 @@ vendor/tesseract  Tesseract.js 一式（同梱・ローカル実行）
 
 開発者はユーザーの画像・テキスト・APIキーなどを一切収集しません。詳細は [PRIVACY.md](PRIVACY.md) を参照してください。
 
+## 免責事項
+
+[DISCLAIMER.md](DISCLAIMER.md) を参照してください。翻訳結果の正確性は保証されません。DeepL/Gemini APIの利用料金はユーザー負担です。
+
 ## ライセンス
 
 [MIT License](LICENSE)
